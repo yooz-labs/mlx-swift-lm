@@ -64,6 +64,10 @@ public protocol LoRALayer: Module {
     /// `QLoRALinear`, `DoRALinear`, `QDoRALinear`) override this with a
     /// stored property to provide the real toggle.
     var loraEnabled: Bool { get set }
+
+    /// Replace the adapter's low-rank weight matrices and scale in O(1) without
+    /// replacing modules or allocating random tensors.
+    func setAdapterWeights(loraA: MLXArray, loraB: MLXArray, scale: Float)
 }
 
 extension LoRALayer {
@@ -73,6 +77,10 @@ extension LoRALayer {
     public var loraEnabled: Bool {
         get { true }
         set { /* no-op: this conformer doesn't support runtime toggling */  }
+    }
+
+    public func setAdapterWeights(loraA: MLXArray, loraB: MLXArray, scale: Float) {
+        /* no-op: this conformer doesn't support runtime weight swapping */
     }
 }
 
@@ -88,6 +96,25 @@ extension Module {
             if let layer = module as? LoRALayer {
                 layer.loraEnabled = enabled
             }
+        }
+    }
+
+    /// Walk all submodules once and return `(path, layer)` pairs for every
+    /// attached `LoRALayer`. Callers can cache this list to swap adapters or
+    /// toggle `loraEnabled` at runtime with zero reflection.
+    public func loraLayerHandles() -> [(path: String, layer: LoRALayer)] {
+        self.namedModules().compactMap { path, module in
+            guard let layer = module as? LoRALayer else { return nil }
+            return (path: path, layer: layer)
+        }
+    }
+
+    /// Walk all submodules once and return `(path, layer)` pairs for every
+    /// attached `QLoRALinear`.
+    public func qLoRALayerHandles() -> [(path: String, layer: QLoRALinear)] {
+        self.namedModules().compactMap { path, module in
+            guard let layer = module as? QLoRALinear else { return nil }
+            return (path: path, layer: layer)
         }
     }
 }

@@ -24,11 +24,17 @@ import MLXOptimizers
 /// - ``QLoRALinear``
 public class LoRALinear: Linear, LoRALayer {
 
-    let scale: Float
+    public var scale: Float
     public var loraEnabled: Bool = true
 
     @ParameterInfo(key: "lora_a") var loraA: MLXArray
     @ParameterInfo(key: "lora_b") var loraB: MLXArray
+
+    /// Optional runtime weight override used by `setAdapterWeights` so callers
+    /// can hot-swap adapters (including across different ranks) in O(1) without
+    /// violating `@ParameterInfo`'s immutable-binding contract.
+    private var overrideLoraA: MLXArray?
+    private var overrideLoraB: MLXArray?
 
     required public init(
         _ inputDimensions: Int, _ outputDimensions: Int, rank: Int = 8, bias: Bool = false,
@@ -46,6 +52,49 @@ public class LoRALinear: Linear, LoRALayer {
         super.init(weight: linear.weight, bias: linear.bias)
 
         freeze()
+    }
+
+    /// Inference skeleton initializer: allocates zero tensors in `dtype` (defaults to
+    /// `linear.weight.dtype`) with `loraEnabled` defaulting to `false` so runtime
+    /// multi-adapter swapping does not generate random weights.
+    public init(
+        skeletonFor linear: Linear,
+        rank: Int = 8,
+        scale: Float = 20.0,
+        dtype: DType? = nil,
+        enabled: Bool = false
+    ) {
+        let (outputDimensions, inputDimensions) = linear.shape
+        let targetDType = dtype ?? linear.weight.dtype
+        self.scale = scale
+        self.loraEnabled = enabled
+        self._loraA.wrappedValue = MLXArray.zeros([inputDimensions, rank], dtype: targetDType)
+        self._loraB.wrappedValue = MLXArray.zeros([rank, outputDimensions], dtype: targetDType)
+
+        super.init(weight: linear.weight, bias: linear.bias)
+
+        freeze()
+    }
+
+    public static func skeleton(
+        linear: Linear,
+        rank: Int = 8,
+        scale: Float = 20.0,
+        dtype: DType? = nil,
+        enabled: Bool = false
+    ) -> LoRALayer {
+        if let linear = linear as? QuantizedLinear {
+            return QLoRALinear.skeleton(
+                linear: linear, rank: rank, scale: scale, dtype: dtype, enabled: enabled)
+        }
+        return LoRALinear(
+            skeletonFor: linear, rank: rank, scale: scale, dtype: dtype, enabled: enabled)
+    }
+
+    public func setAdapterWeights(loraA: MLXArray, loraB: MLXArray, scale: Float) {
+        self.overrideLoraA = loraA
+        self.overrideLoraB = loraB
+        self.scale = scale
     }
 
     /// Freeze all parameters except the lora parameters
@@ -91,8 +140,12 @@ public class LoRALinear: Linear, LoRALayer {
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let y = super.callAsFunction(x.asType(weight.dtype))
         if !loraEnabled { return y }
-        let z = matmul(matmul(x, self.loraA), self.loraB)
-        return y + scale * z
+        let activeA = overrideLoraA ?? self.loraA
+        let activeB = overrideLoraB ?? self.loraB
+        let xLora = x.dtype == activeA.dtype ? x : x.asType(activeA.dtype)
+        let z = matmul(matmul(xLora, activeA), activeB)
+        let scaled = scale == 1.0 ? z : scale * z
+        return y + scaled.asType(y.dtype)
     }
 }
 
@@ -101,11 +154,17 @@ public class LoRALinear: Linear, LoRALayer {
 /// See ``LoRALinear`` (equivalent class for `Linear` layers) for more information.
 public class QLoRALinear: QuantizedLinear, LoRALayer {
 
-    let scale: Float
+    public var scale: Float
     public var loraEnabled: Bool = true
 
     @ParameterInfo(key: "lora_a") var loraA: MLXArray
     @ParameterInfo(key: "lora_b") var loraB: MLXArray
+
+    /// Optional runtime weight override used by `setAdapterWeights` so callers
+    /// can hot-swap adapters (including across different ranks) in O(1) without
+    /// violating `@ParameterInfo`'s immutable-binding contract.
+    private var overrideLoraA: MLXArray?
+    private var overrideLoraB: MLXArray?
 
     required public init(
         _ inputDimensions: Int, _ outputDimensions: Int, rank: Int = 8, bias: Bool = false,
@@ -123,10 +182,50 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
 
         super.init(
             weight: linear.weight, bias: linear.bias, scales: linear.scales, biases: linear.biases,
-            groupSize: linear.groupSize, bits: linear.bits)
+            groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
 
         // start frozen except for the lora keys
         freeze()
+    }
+
+    /// Inference skeleton initializer: allocates zero tensors in `dtype` (defaults to
+    /// `linear.scales.dtype`, e.g. `.bfloat16`) with `loraEnabled` defaulting to `false`.
+    public init(
+        skeletonFor linear: QuantizedLinear,
+        rank: Int = 8,
+        scale: Float = 20.0,
+        dtype: DType? = nil,
+        enabled: Bool = false
+    ) {
+        let (outputDimensions, inputDimensions) = linear.shape
+        let targetDType = dtype ?? linear.scales.dtype
+        self.scale = scale
+        self.loraEnabled = enabled
+        self._loraA.wrappedValue = MLXArray.zeros([inputDimensions, rank], dtype: targetDType)
+        self._loraB.wrappedValue = MLXArray.zeros([rank, outputDimensions], dtype: targetDType)
+
+        super.init(
+            weight: linear.weight, bias: linear.bias, scales: linear.scales, biases: linear.biases,
+            groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
+
+        freeze()
+    }
+
+    public static func skeleton(
+        linear: QuantizedLinear,
+        rank: Int = 8,
+        scale: Float = 20.0,
+        dtype: DType? = nil,
+        enabled: Bool = false
+    ) -> LoRALayer {
+        QLoRALinear(
+            skeletonFor: linear, rank: rank, scale: scale, dtype: dtype, enabled: enabled)
+    }
+
+    public func setAdapterWeights(loraA: MLXArray, loraB: MLXArray, scale: Float) {
+        self.overrideLoraA = loraA
+        self.overrideLoraB = loraB
+        self.scale = scale
     }
 
     /// Freeze all parameters except the lora parameters
@@ -177,7 +276,11 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let y = super.callAsFunction(x.asType(scales.dtype))
         if !loraEnabled { return y }
-        let z = matmul(matmul(x, self.loraA), self.loraB)
-        return y + scale * z
+        let activeA = overrideLoraA ?? self.loraA
+        let activeB = overrideLoraB ?? self.loraB
+        let xLora = x.dtype == activeA.dtype ? x : x.asType(activeA.dtype)
+        let z = matmul(matmul(xLora, activeA), activeB)
+        let scaled = scale == 1.0 ? z : scale * z
+        return y + scaled.asType(y.dtype)
     }
 }
