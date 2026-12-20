@@ -66,6 +66,9 @@ public struct LoRAConfiguration: Sendable, Codable {
 }
 
 /// Pre-loaded, dtype-normalized LoRA adapter weights ready for O(1) runtime swapping.
+///
+/// All arrays in `weights` are eagerly evaluated in `init` so the struct is safe to
+/// send across concurrency domains (`@unchecked Sendable`).
 public struct LoRAPreloadedAdapter: @unchecked Sendable {
     public let configuration: LoRAConfiguration
     public let weights: [String: (a: MLXArray, b: MLXArray)]
@@ -82,6 +85,11 @@ public struct LoRAPreloadedAdapter: @unchecked Sendable {
         self.weights = weights
         self.effectiveScale = effectiveScale
         self.dtype = dtype
+
+        let arrays = weights.values.flatMap { [$0.a, $0.b] }
+        if !arrays.isEmpty {
+            eval(arrays)
+        }
     }
 }
 
@@ -213,9 +221,13 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
     /// `loraEnabled = false` and zero-initialized tensors in `dtype`) across the last
     /// `numLayers` entries of `model.loraLayers`.
     ///
-    /// Idempotent: any layer already wrapped as a `LoRALayer` is left untouched.
-    /// Returns all `(path, layer)` handles keyed by full module path from `model` root
-    /// (matching `adapters.safetensors` keys after stripping `.lora_a`/`.lora_b`).
+    /// - Important: Idempotent — any layer already wrapped as a `LoRALayer` is left untouched
+    ///   with its existing `rank`, `scale`, `dtype`, and `loraEnabled` state. Throws
+    ///   `ModelAdapterError.invalidAdapterWeights` if zero layers match `targetKeys` within the
+    ///   targeted `suffix(numLayers)` range.
+    /// - Returns: `(path, layer)` handles scoped to the targeted `suffix(numLayers)` layers,
+    ///   keyed by full module path from `model` root (matching `adapters.safetensors` keys
+    ///   after stripping `.lora_a`/`.lora_b`).
     @discardableResult
     public static func installSkeleton(
         into model: LanguageModel,
@@ -234,16 +246,22 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         guard rank > 0 else {
             throw ModelAdapterError.invalidAdapterWeights("rank must be > 0 (got \(rank))")
         }
+        guard scale.isFinite else {
+            throw ModelAdapterError.invalidAdapterWeights("scale must be finite (got \(scale))")
+        }
 
         let layers = lora.loraLayers.suffix(numLayers)
         let targetKeys = keys ?? lora.loraDefaultKeys
+        var matchedCount = 0
         replaceLayers(layers: layers, keys: targetKeys) { (target: Module) -> Module? in
             if target is LoRALayer {
+                matchedCount += 1
                 return nil
             }
             guard let linear = target as? Linear else {
                 return nil
             }
+            matchedCount += 1
             return LoRALinear.skeleton(
                 linear: linear,
                 rank: rank,
@@ -253,7 +271,21 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             )
         }
 
-        let handles = model.loraLayerHandles()
+        guard matchedCount > 0 else {
+            throw ModelAdapterError.invalidAdapterWeights(
+                "installSkeleton matched 0 layers (numLayers=\(numLayers), keys=\(targetKeys.count))"
+            )
+        }
+
+        let targetLayerIDs = Set(layers.flatMap { layer in
+            layer.namedModules().compactMap { _, module -> ObjectIdentifier? in
+                guard let loraLayer = module as? LoRALayer else { return nil }
+                return ObjectIdentifier(loraLayer)
+            }
+        })
+        let handles = model.loraLayerHandles().filter {
+            targetLayerIDs.contains(ObjectIdentifier($0.layer))
+        }
         let zeroParams = handles.flatMap { _, layer -> [MLXArray] in
             if let q = layer as? QLoRALinear {
                 return [q.loraA, q.loraB]
@@ -268,9 +300,14 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         return handles
     }
 
-    /// Loads `adapter_config.json` and `adapters.safetensors` from `directory`, validates
-    /// 100% of tensor keys and rank shapes, casts all adapter weights to `dtype` (default
-    /// `.bfloat16`), and optionally folds `scale` into `lora_b` (yielding `effectiveScale == 1.0`).
+    /// Loads MLX-native `adapter_config.json` and `adapters.safetensors` from `directory`
+    /// (not PEFT format), validates 100% of tensor keys and rank shapes, casts all adapter
+    /// weights to `dtype` (default `.bfloat16`), and optionally folds `scale` into `lora_b`
+    /// (yielding `effectiveScale == 1.0`).
+    ///
+    /// - Note: Full `[inDim, rank]` / `[rank, outDim]` shape checks against a live model are
+    ///   deferred to `validateAdapterWeights(_:against:)`. Folding large scales into `.float16`
+    ///   may overflow `65504` or underflow `< 6e-8`; prefer `.bfloat16` when `foldScale == true`.
     public static func loadWeightsDictionary(
         from directory: URL,
         dtype: DType = .bfloat16,
@@ -291,6 +328,10 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         let rank = configuration.loraParameters.rank
         guard rank > 0 else {
             throw ModelAdapterError.invalidAdapterWeights("rank must be > 0 (got \(rank))")
+        }
+        let configScale = configuration.loraParameters.scale
+        guard configScale.isFinite else {
+            throw ModelAdapterError.invalidAdapterWeights("scale must be finite (got \(configScale))")
         }
 
         let weightsURL = directory.appending(component: "adapters.safetensors")
@@ -325,14 +366,11 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
             )
         }
 
-        let configScale = configuration.loraParameters.scale
-        let shouldFold = foldScale && configScale != 1.0
-        let effectiveScale: Float = foldScale ? 1.0 : configScale
+        let shouldFold = foldScale && configScale != 1.0 && configScale != 0.0
+        let effectiveScale: Float = (foldScale && configScale != 0.0) ? 1.0 : configScale
 
         var result: [String: (a: MLXArray, b: MLXArray)] = [:]
         result.reserveCapacity(loraAMap.count)
-        var arraysToEval: [MLXArray] = []
-        arraysToEval.reserveCapacity(loraAMap.count * 2)
 
         for path in aKeys.sorted() {
             guard let rawA = loraAMap[path], let rawB = loraBMap[path] else { continue }
@@ -347,18 +385,16 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
 
             let castA = rawA.dtype == dtype ? rawA : rawA.asType(dtype)
             let castB: MLXArray
-            if shouldFold {
+            if configScale == 0.0 && foldScale {
+                castB = MLXArray.zeros(rawB.shape, dtype: dtype)
+            } else if shouldFold {
                 castB = (rawB.asType(.float32) * configScale).asType(dtype)
             } else {
                 castB = rawB.dtype == dtype ? rawB : rawB.asType(dtype)
             }
 
             result[path] = (a: castA, b: castB)
-            arraysToEval.append(castA)
-            arraysToEval.append(castB)
         }
-
-        eval(arraysToEval)
 
         return LoRAPreloadedAdapter(
             configuration: configuration,
@@ -368,22 +404,48 @@ public struct LoRAContainer: ModelAdapter, @unchecked Sendable {
         )
     }
 
-    /// Validates that 100% of module paths and tensor shapes in `preloaded` match the
-    /// installed `LoRALayer` handles on a model.
+    /// Validates that `preloaded` is non-empty, has a finite `effectiveScale`, matching
+    /// weight dtypes, and that 100% of module paths and tensor shapes in `preloaded` match
+    /// swappable `LoRALayer` handles (`supportsAdapterWeightSwap == true`) in `layerMap`.
+    ///
+    /// - Note: Checks `preloaded.weights.keys ⊆ layerMap.keys` (subset, not equality).
+    ///   Callers swapping from a wider adapter to a narrower adapter must disable untouched
+    ///   handles so stale layers do not remain enabled.
     public static func validateAdapterWeights(
         _ preloaded: LoRAPreloadedAdapter,
         against layerMap: [String: LoRALayer]
     ) throws {
+        guard !preloaded.weights.isEmpty else {
+            throw ModelAdapterError.invalidAdapterWeights("Preloaded adapter contains no weights")
+        }
+        guard preloaded.effectiveScale.isFinite else {
+            throw ModelAdapterError.invalidAdapterWeights(
+                "Preloaded adapter effectiveScale must be finite (got \(preloaded.effectiveScale))"
+            )
+        }
         let rank = preloaded.configuration.loraParameters.rank
+        guard rank > 0 else {
+            throw ModelAdapterError.invalidAdapterWeights("Preloaded adapter rank must be > 0 (got \(rank))")
+        }
         for (path, pair) in preloaded.weights {
             guard let layer = layerMap[path] else {
                 throw ModelAdapterError.invalidAdapterWeights(
                     "Adapter layer '\(path)' not found on target model (installed handles: \(layerMap.count))"
                 )
             }
+            guard layer.supportsAdapterWeightSwap else {
+                throw ModelAdapterError.invalidAdapterWeights(
+                    "Target module '\(path)' (\(type(of: layer))) does not support runtime weight swapping"
+                )
+            }
             guard let linear = layer as? Linear else {
                 throw ModelAdapterError.invalidAdapterWeights(
                     "Target module '\(path)' is not a Linear/QuantizedLinear subclass")
+            }
+            guard pair.a.dtype == preloaded.dtype, pair.b.dtype == preloaded.dtype else {
+                throw ModelAdapterError.invalidAdapterWeights(
+                    "DType mismatch for '\(path)': lora_a=\(pair.a.dtype), lora_b=\(pair.b.dtype), expected \(preloaded.dtype)"
+                )
             }
             let (outDim, inDim) = linear.shape
             guard pair.a.shape == [inDim, rank] else {

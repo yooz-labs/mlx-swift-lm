@@ -24,8 +24,9 @@ import MLXOptimizers
 /// - ``QLoRALinear``
 public class LoRALinear: Linear, LoRALayer {
 
-    public var scale: Float
+    public private(set) var scale: Float
     public var loraEnabled: Bool = true
+    public var supportsAdapterWeightSwap: Bool { true }
 
     @ParameterInfo(key: "lora_a") var loraA: MLXArray
     @ParameterInfo(key: "lora_b") var loraB: MLXArray
@@ -91,10 +92,23 @@ public class LoRALinear: Linear, LoRALayer {
             skeletonFor: linear, rank: rank, scale: scale, dtype: dtype, enabled: enabled)
     }
 
+    /// Replace the active low-rank weight matrices and scale in O(1) for inference.
+    ///
+    /// - Important: Runtime overrides shadow `@ParameterInfo` (`loraA`/`loraB`) so
+    ///   `parameters()`, `trainableParameters()`, and `update(parameters:)` continue to
+    ///   see the original `@ParameterInfo` tensors until `clearAdapterWeights()` is called.
+    ///   Callers must validate shapes and dtypes via `LoRAContainer.validateAdapterWeights`
+    ///   prior to swapping. `loraEnabled` is unchanged by this call.
     public func setAdapterWeights(loraA: MLXArray, loraB: MLXArray, scale: Float) {
         self.overrideLoraA = loraA
         self.overrideLoraB = loraB
         self.scale = scale
+    }
+
+    /// Release any runtime override tensors and restore `@ParameterInfo` visibility.
+    public func clearAdapterWeights() {
+        self.overrideLoraA = nil
+        self.overrideLoraB = nil
     }
 
     /// Freeze all parameters except the lora parameters
@@ -128,18 +142,26 @@ public class LoRALinear: Linear, LoRALayer {
 
     /// Convert back into a fused `Linear` layer.
     ///
+    /// When `loraEnabled == false` or `scale == 0.0`, returns the unadapted base layer
+    /// via `reverted()` instead of baking in inactive adapter weights.
+    ///
     /// ### See Also
     /// - ``QLoRALinear/fused()``
     public func fused() -> Module {
+        if !loraEnabled || scale == 0.0 {
+            return reverted()
+        }
         let dtype = weight.dtype
-        let loraB = (scale * loraB.T).asType(dtype)
-        let loraA = loraA.T.asType(dtype)
+        let activeA = overrideLoraA ?? loraA
+        let activeB = overrideLoraB ?? loraB
+        let loraB = (scale * activeB.T).asType(dtype)
+        let loraA = activeA.T.asType(dtype)
         return Linear(weight: weight + matmul(loraB, loraA), bias: bias)
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let y = super.callAsFunction(x.asType(weight.dtype))
-        if !loraEnabled { return y }
+        if !loraEnabled || scale == 0.0 { return y }
         let activeA = overrideLoraA ?? self.loraA
         let activeB = overrideLoraB ?? self.loraB
         let xLora = x.dtype == activeA.dtype ? x : x.asType(activeA.dtype)
@@ -154,8 +176,9 @@ public class LoRALinear: Linear, LoRALayer {
 /// See ``LoRALinear`` (equivalent class for `Linear` layers) for more information.
 public class QLoRALinear: QuantizedLinear, LoRALayer {
 
-    public var scale: Float
+    public private(set) var scale: Float
     public var loraEnabled: Bool = true
+    public var supportsAdapterWeightSwap: Bool { true }
 
     @ParameterInfo(key: "lora_a") var loraA: MLXArray
     @ParameterInfo(key: "lora_b") var loraB: MLXArray
@@ -222,10 +245,23 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
             skeletonFor: linear, rank: rank, scale: scale, dtype: dtype, enabled: enabled)
     }
 
+    /// Replace the active low-rank weight matrices and scale in O(1) for inference.
+    ///
+    /// - Important: Runtime overrides shadow `@ParameterInfo` (`loraA`/`loraB`) so
+    ///   `parameters()`, `trainableParameters()`, and `update(parameters:)` continue to
+    ///   see the original `@ParameterInfo` tensors until `clearAdapterWeights()` is called.
+    ///   Callers must validate shapes and dtypes via `LoRAContainer.validateAdapterWeights`
+    ///   prior to swapping. `loraEnabled` is unchanged by this call.
     public func setAdapterWeights(loraA: MLXArray, loraB: MLXArray, scale: Float) {
         self.overrideLoraA = loraA
         self.overrideLoraB = loraB
         self.scale = scale
+    }
+
+    /// Release any runtime override tensors and restore `@ParameterInfo` visibility.
+    public func clearAdapterWeights() {
+        self.overrideLoraA = nil
+        self.overrideLoraB = nil
     }
 
     /// Freeze all parameters except the lora parameters
@@ -258,24 +294,33 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
 
     /// Convert back into a fused `QuantizedLinear` layer.
     ///
+    /// When `loraEnabled == false` or `scale == 0.0`, returns the unadapted base layer
+    /// via `reverted()` instead of baking in inactive adapter weights.
+    ///
     /// ### See Also
     /// - ``LoRALinear/fused()``
     public func fused() -> Module {
+        if !loraEnabled || scale == 0.0 {
+            return reverted()
+        }
         let weight = dequantizedWeight
         let dtype = dequantizedWeight.dtype
-        let loraB = (scale * loraB.T).asType(dtype)
-        let loraA = loraA.T.asType(dtype)
+        let activeA = overrideLoraA ?? loraA
+        let activeB = overrideLoraB ?? loraB
+        let loraB = (scale * activeB.T).asType(dtype)
+        let loraA = activeA.T.asType(dtype)
         return QuantizedLinear(
             weight: weight + matmul(loraB, loraA),
             bias: bias,
             groupSize: groupSize,
-            bits: bits
+            bits: bits,
+            mode: mode
         )
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let y = super.callAsFunction(x.asType(scales.dtype))
-        if !loraEnabled { return y }
+        if !loraEnabled || scale == 0.0 { return y }
         let activeA = overrideLoraA ?? self.loraA
         let activeB = overrideLoraB ?? self.loraB
         let xLora = x.dtype == activeA.dtype ? x : x.asType(activeA.dtype)
