@@ -124,6 +124,12 @@ final class LoRARuntimeSwapTests: XCTestCase {
             eval(y)
             XCTAssertFalse(y[0, 0].item(Float.self).isNaN, "scale == 0 must short-circuit before 0 * inf")
             XCTAssertEqual(y[0, 0].item(Float.self), 4.0, accuracy: 1e-3)
+
+            let fusedZero = layer.fused() as! Linear
+            let yFusedZero = fusedZero(x)
+            eval(yFusedZero)
+            XCTAssertFalse(yFusedZero[0, 0].item(Float.self).isNaN)
+            XCTAssertEqual(yFusedZero[0, 0].item(Float.self), 4.0, accuracy: 1e-3)
         }
     }
 

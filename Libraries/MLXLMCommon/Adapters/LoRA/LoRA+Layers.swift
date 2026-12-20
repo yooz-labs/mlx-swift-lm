@@ -25,6 +25,7 @@ import MLXOptimizers
 public class LoRALinear: Linear, LoRALayer {
 
     public private(set) var scale: Float
+    private let baseScale: Float
     public var loraEnabled: Bool = true
     public var supportsAdapterWeightSwap: Bool { true }
 
@@ -43,6 +44,7 @@ public class LoRALinear: Linear, LoRALayer {
     ) {
         // Scale for low-rank update
         self.scale = scale
+        self.baseScale = scale
 
         // Low rank lora weights
         let loraScale = 1 / sqrt(Float(inputDimensions))
@@ -68,6 +70,7 @@ public class LoRALinear: Linear, LoRALayer {
         let (outputDimensions, inputDimensions) = linear.shape
         let targetDType = dtype ?? linear.weight.dtype
         self.scale = scale
+        self.baseScale = scale
         self.loraEnabled = enabled
         self._loraA.wrappedValue = MLXArray.zeros([inputDimensions, rank], dtype: targetDType)
         self._loraB.wrappedValue = MLXArray.zeros([rank, outputDimensions], dtype: targetDType)
@@ -105,10 +108,11 @@ public class LoRALinear: Linear, LoRALayer {
         self.scale = scale
     }
 
-    /// Release any runtime override tensors and restore `@ParameterInfo` visibility.
+    /// Release any runtime override tensors and restore `@ParameterInfo` visibility and initial scale.
     public func clearAdapterWeights() {
         self.overrideLoraA = nil
         self.overrideLoraB = nil
+        self.scale = baseScale
     }
 
     /// Freeze all parameters except the lora parameters
@@ -177,6 +181,7 @@ public class LoRALinear: Linear, LoRALayer {
 public class QLoRALinear: QuantizedLinear, LoRALayer {
 
     public private(set) var scale: Float
+    private let baseScale: Float
     public var loraEnabled: Bool = true
     public var supportsAdapterWeightSwap: Bool { true }
 
@@ -196,6 +201,7 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
 
         // Scale for low-rank update
         self.scale = scale
+        self.baseScale = scale
 
         // Low rank lora weights
         let loraScale = 1 / sqrt(Float(inputDimensions))
@@ -223,6 +229,7 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
         let (outputDimensions, inputDimensions) = linear.shape
         let targetDType = dtype ?? linear.scales.dtype
         self.scale = scale
+        self.baseScale = scale
         self.loraEnabled = enabled
         self._loraA.wrappedValue = MLXArray.zeros([inputDimensions, rank], dtype: targetDType)
         self._loraB.wrappedValue = MLXArray.zeros([rank, outputDimensions], dtype: targetDType)
@@ -258,10 +265,11 @@ public class QLoRALinear: QuantizedLinear, LoRALayer {
         self.scale = scale
     }
 
-    /// Release any runtime override tensors and restore `@ParameterInfo` visibility.
+    /// Release any runtime override tensors and restore `@ParameterInfo` visibility and initial scale.
     public func clearAdapterWeights() {
         self.overrideLoraA = nil
         self.overrideLoraB = nil
+        self.scale = baseScale
     }
 
     /// Freeze all parameters except the lora parameters
